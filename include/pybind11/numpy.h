@@ -327,6 +327,7 @@ struct npy_api {
     // Unused. Not removed because that affects ABI of the class.
     PyObject *(*PyArray_DescrNewFromType_)(int);
     int (*PyArray_CopyInto_)(PyObject *, PyObject *);
+    // Unused (takes NPY_ORDER enum). Not removed because that affects ABI of the class.
     PyObject *(*PyArray_NewCopy_)(PyObject *, int);
     PyTypeObject *PyArray_Type_;
     PyTypeObject *PyVoidArrType_Type_;
@@ -336,7 +337,7 @@ struct npy_api {
     void (*PyArray_ScalarAsCtype_)(PyObject *, void *);
     PyObject *(*PyArray_FromAny_)(PyObject *, PyObject *, int, int, int, PyObject *);
     int (*PyArray_DescrConverter_)(PyObject *, PyObject **);
-    bool (*PyArray_EquivTypes_)(PyObject *, PyObject *);
+    unsigned char (*PyArray_EquivTypes_)(PyObject *, PyObject *);
     PyObject *(*PyArray_Squeeze_)(PyObject *);
     // Unused. Not removed because that affects ABI of the class.
     int (*PyArray_SetBaseObject_)(PyObject *, PyObject *);
@@ -344,7 +345,9 @@ struct npy_api {
     PyArray_Proxy *(*_PyArray_GET_ITEM_DATA_)(const PyObject *);
     PyArrayDescr_Proxy *(*_PyDataType_GET_ITEM_DATA_)(const PyObject *);
 #endif
+    // Unused (takes NPY_ORDER enum). Not removed because that affects ABI of the class.
     PyObject *(*PyArray_Resize_)(PyObject *, PyArray_Dims *, int, int);
+    // Unused (takes NPY_ORDER enum). Not removed because that affects ABI of the class.
     PyObject *(*PyArray_Newshape_)(PyObject *, PyArray_Dims *, int);
     PyObject *(*PyArray_View_)(PyObject *, PyObject *, PyObject *);
 
@@ -621,6 +624,33 @@ inline const PyArrayDescr2_Proxy *array_descriptor2_proxy(const PyObject *ptr) {
 
 inline bool check_flags(const void *ptr, int flag) {
     return (flag == (array_proxy(ptr)->flags & flag));
+}
+
+// Equivalent to PyArray_NewCopy(arr, NPY_ANYORDER) without invoking PyArray_NewCopy_
+// through an int parameter (NumPy defines it taking enum NPY_ORDER).
+inline PyObject *copy_array_anyorder(PyObject *arr) {
+    auto &api = npy_api::get();
+    const bool is_fortran = check_flags(arr, npy_api::NPY_ARRAY_F_CONTIGUOUS_)
+                            && !check_flags(arr, npy_api::NPY_ARRAY_C_CONTIGUOUS_);
+    auto *proxy = array_proxy(arr);
+    Py_INCREF(proxy->descr);
+    PyObject *copy
+        = api.PyArray_NewFromDescr_(api.PyArray_Type_,
+                                    proxy->descr,
+                                    proxy->nd,
+                                    reinterpret_cast<Py_intptr_t const *>(proxy->dimensions),
+                                    nullptr,
+                                    nullptr,
+                                    is_fortran ? 1 : 0,
+                                    nullptr);
+    if (!copy) {
+        return nullptr;
+    }
+    if (api.PyArray_CopyInto_(copy, arr) < 0) {
+        Py_DECREF(copy);
+        return nullptr;
+    }
+    return copy;
 }
 
 template <typename T>
@@ -1150,8 +1180,10 @@ public:
             if (base) {
                 api.PyArray_SetBaseObject_(tmp.ptr(), base.inc_ref().ptr());
             } else {
-                tmp = reinterpret_steal<object>(
-                    api.PyArray_NewCopy_(tmp.ptr(), -1 /* any order */));
+                tmp = reinterpret_steal<object>(detail::copy_array_anyorder(tmp.ptr()));
+                if (!tmp) {
+                    throw error_already_set();
+                }
             }
         }
         m_ptr = tmp.release().ptr();
@@ -1343,13 +1375,25 @@ public:
     /// If refcheck is true and more that one reference exist to this array
     /// then resize will succeed only if it makes a reshape, i.e. original size doesn't change
     void resize(ShapeContainer new_shape, bool refcheck = true) {
-        detail::npy_api::PyArray_Dims d
-            = {// Use reinterpret_cast for PyPy on Windows (remove if fixed, checked on 7.3.1)
-               reinterpret_cast<Py_intptr_t *>(new_shape->data()),
-               int(new_shape->size())};
-        // try to resize, set ordering param to -1 cause it's not used anyway
-        auto new_array = reinterpret_steal<object>(
-            detail::npy_api::get().PyArray_Resize_(m_ptr, &d, int(refcheck), -1));
+        tuple shape_tuple(new_shape->size());
+        for (size_t i = 0; i < new_shape->size(); ++i) {
+            shape_tuple[i] = int_((*new_shape)[i]);
+        }
+        auto &api = detail::npy_api::get();
+        object resize_method
+            = getattr(handle(reinterpret_cast<PyObject *>(api.PyArray_Type_)), "resize");
+        PyObject *new_array_ptr = nullptr;
+        if (refcheck) {
+            PyObject *args[2] = {m_ptr, shape_tuple.ptr()};
+            new_array_ptr = PyObject_Vectorcall(resize_method.ptr(), args, 2, nullptr);
+        } else {
+            tuple kwnames(1);
+            kwnames[0] = pybind11::str("refcheck");
+            bool_ refcheck_obj(false);
+            PyObject *args[3] = {m_ptr, shape_tuple.ptr(), refcheck_obj.ptr()};
+            new_array_ptr = PyObject_Vectorcall(resize_method.ptr(), args, 2, kwnames.ptr());
+        }
+        auto new_array = reinterpret_steal<object>(new_array_ptr);
         if (!new_array) {
             throw error_already_set();
         }
@@ -1360,10 +1404,16 @@ public:
 
     /// Optional `order` parameter omitted, to be added as needed.
     array reshape(ShapeContainer new_shape) {
-        detail::npy_api::PyArray_Dims d
-            = {reinterpret_cast<Py_intptr_t *>(new_shape->data()), int(new_shape->size())};
-        auto new_array
-            = reinterpret_steal<array>(detail::npy_api::get().PyArray_Newshape_(m_ptr, &d, 0));
+        tuple shape_tuple(new_shape->size());
+        for (size_t i = 0; i < new_shape->size(); ++i) {
+            shape_tuple[i] = int_((*new_shape)[i]);
+        }
+        auto &api = detail::npy_api::get();
+        object reshape_method
+            = getattr(handle(reinterpret_cast<PyObject *>(api.PyArray_Type_)), "reshape");
+        PyObject *args[2] = {m_ptr, shape_tuple.ptr()};
+        auto new_array = reinterpret_steal<array>(
+            PyObject_Vectorcall(reshape_method.ptr(), args, 2, nullptr));
         if (!new_array) {
             throw error_already_set();
         }
@@ -1574,6 +1624,7 @@ public:
         return api.PyArray_Check_(h.ptr())
                && api.PyArray_EquivTypes_(detail::array_proxy(h.ptr())->descr,
                                           dtype::of<T>().ptr())
+                      != 0
                && detail::check_flags(h.ptr(), ExtraFlags & (array::c_style | array::f_style));
     }
 
@@ -1659,7 +1710,7 @@ struct pyobject_caster<array_t<T, ExtraFlags>> {
 template <typename T>
 struct compare_buffer_info<T, detail::enable_if_t<detail::is_pod_struct<T>::value>> {
     static bool compare(const buffer_info &b) {
-        return npy_api::get().PyArray_EquivTypes_(dtype::of<T>().ptr(), dtype(b).ptr());
+        return npy_api::get().PyArray_EquivTypes_(dtype::of<T>().ptr(), dtype(b).ptr()) != 0;
     }
 };
 
@@ -1820,7 +1871,7 @@ PYBIND11_NOINLINE void register_structured_dtype(any_container<field_descriptor>
     // Smoke test: verify that NumPy properly parses our buffer format string
     auto &api = npy_api::get();
     auto arr = array(buffer_info(nullptr, itemsize, format_str, 1));
-    if (!api.PyArray_EquivTypes_(dtype_ptr, arr.dtype().ptr())) {
+    if (api.PyArray_EquivTypes_(dtype_ptr, arr.dtype().ptr()) == 0) {
         pybind11_fail("NumPy: invalid buffer descriptor!");
     }
 
@@ -1864,7 +1915,7 @@ private:
             return false;
         }
         if (auto descr = reinterpret_steal<object>(api.PyArray_DescrFromScalar_(obj))) {
-            if (api.PyArray_EquivTypes_(dtype_ptr(), descr.ptr())) {
+            if (api.PyArray_EquivTypes_(dtype_ptr(), descr.ptr()) != 0) {
 #if defined(PYBIND11_OPAQUE_PYOBJECT)
                 // The scalar struct is opaque. Use the base type's buffer slot: it exposes the
                 // scalar's own storage, which outlives the view. A subclass __buffer__
